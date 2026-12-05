@@ -105,7 +105,7 @@ _REPLAY_CACHE = {}
 
 def fitted_bin_response(model, time, errors, samples, model_kwargs, *, kernel='auto',
                         ld_profile='quadratic', power2_exact=True,
-                        detrend_type='none', marginalized=False):
+                        detrend_type='none', marginalized=False, exposure=None):
     """Replay one fitted lane at its sample-site medians, including its priors.
 
     ``samples`` and channel-varying kwargs retain a length-one channel axis.
@@ -169,6 +169,9 @@ def fitted_bin_response(model, time, errors, samples, model_kwargs, *, kernel='a
             u=coefficients, _jaxoplanet_kernel=kernel, _ld_profile=ld_profile)
         if ld_profile == 'power2' and power2_exact:
             transit_params.update(c1=tr['c1']['value'][0], c2=tr['c2']['value'][0], _power2_exact=True)
+        if exposure is not None:
+            from models.exposure import EXPOSURE_KEY
+            transit_params[EXPOSURE_KEY] = exposure
         transit = compute_transit_model(transit_params, t)
         if marginalized:
             dynamic_design, _ = build_marginalized_trend_design(
@@ -274,6 +277,7 @@ def spectroscopic_responses(fit, samples, errors, *, ld_profile='quadratic'):
             kernel=fit.builder_kwargs.get('jaxoplanet_kernel', 'auto'), ld_profile=ld_profile,
             power2_exact=(fit.builder_kwargs.get('power2_evaluation', 'auto') != 'polynomial'
                           and getattr(fit, 'ld_mode', None) != 'interpolated'),
-            detrend_type=fit.detrend_type, marginalized=fit.trend_mode == 'gaussian_marginalized'))
+            detrend_type=fit.detrend_type, marginalized=fit.trend_mode == 'gaussian_marginalized',
+            exposure=fit.builder_kwargs.get('exposure')))
         elapsed.append(time.perf_counter()-start)
     return rows, elapsed

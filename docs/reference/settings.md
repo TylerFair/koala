@@ -16,6 +16,7 @@ Anything under `flags` that koala doesn't recognize gets a warning and is otherw
 | `input_file` | required | the extracted spectra (`fits_file` also works) |
 | `input_dir` | | directory of `input_file`, relative to `path` |
 | `input_format` | `auto` | `exotedrf`, `eureka` or `sparta` |
+| `exposure_time` | from the headers, else the cadence | exposure time in seconds, see [the exposure time](../guide/configuration.md#the-exposure-time) |
 | `output_dir` | `<name>_RESULTS` | where the results go, relative to `path` |
 | `path` | `.` | base directory for `input_dir` and `output_dir` |
 | `host_device` | automatic | `cpu` or `gpu` |
@@ -114,6 +115,7 @@ In the channel fits, the polynomial coefficients have uniform(−10, 10) priors 
 | `spectro_fixed_timescale_trends` | `true` | keep the white-light ramp timescale in the channel fits |
 | `spectro_trend_basis` | | `elapsed_days` to put channel polynomial priors on time since the first integration |
 | `spectro_trend_bounds` | | per-coefficient `[low, high]` bounds for the channel trends, for example `A_jump: [-10, 10]` |
+| `exposure_integration` | `auto` | average the model over each exposure; `off` uses the mid-time flux, an integer fixes the nodes per integration |
 | `trend_inference` | `sampled_uniform` | `gaussian_marginalized` integrates the linear trend coefficients analytically under Gaussian priors |
 | `trend_prior_scale` | 0.1 | the width of those Gaussian priors |
 | `spectro_free_t0` | `false` | fit a transit time in every channel, see [timing spectra](../case_studies/timing_spectra.md) |

@@ -33,6 +33,7 @@ from models.gp import (
     validate_gp_times,
 )
 from models.detrend import resolve_detrend_kernel
+from models.exposure import exposure_identity
 from .surface_outputs import save_surface_results
 from .constants import HARMONICA_INIT_ODD_COEFF, SURFACE_PARAMS
 from .config import trend_prior_tau_range
@@ -267,8 +268,11 @@ def _save_whitelight_gp_database(path, wl_flux, products):
     _atomic_dataframe_csv(frame, path, index=True)
 
 
-def _evaluate_initial_model(params, time, detrending_type):
+def _evaluate_initial_model(params, time, detrending_type, exposure=None):
     """Evaluate the deterministic mean for initialization diagnostics."""
+    if exposure is not None:
+        from models.exposure import EXPOSURE_KEY
+        params = {**params, EXPOSURE_KEY: exposure}
     if 'gp' in detrending_type:
         return compute_lc_linear(params, time)
     try:
@@ -693,8 +697,10 @@ def _optimize_white_light_start(
         if "rors" not in params_opt and "depths" in params_opt:
             params_opt["rors"] = jnp.sqrt(params_opt["depths"])
 
-        flux_init = _evaluate_initial_model(params_complete, context.data.wl_time, context.detrending_type)
-        flux_opt  = _evaluate_initial_model(params_opt, context.data.wl_time, context.detrending_type)
+        flux_init = _evaluate_initial_model(params_complete, context.data.wl_time, context.detrending_type,
+                                    context._engine_wl_kw.get('exposure'))
+        flux_opt  = _evaluate_initial_model(params_opt, context.data.wl_time, context.detrending_type,
+                                    context._engine_wl_kw.get('exposure'))
         if getattr(context, 'plots_mode', context.cfg.get('flags', {}).get('plots', 'full')) != 'minimal':
             white_light_start(context.data.wl_time, context.data.wl_flux, context.data.wl_flux_err,
                               flux_init, flux_opt,
@@ -716,7 +722,8 @@ def _plot_white_light_start(*, context, U_mu_wl, hyper_params_wl, init_params_wl
             init_params_wl, context.n_planets, context=context, U_mu_wl=U_mu_wl,
             hyper_params_wl=hyper_params_wl,
         )
-        flux_preopt = _evaluate_initial_model(params_preopt, context.data.wl_time, context.detrending_type)
+        flux_preopt = _evaluate_initial_model(params_preopt, context.data.wl_time, context.detrending_type,
+                                    context._engine_wl_kw.get('exposure'))
 
         # Retain the evaluated start for diagnostics; the optimized comparison
         # writes the single start figure after optimization.
@@ -1550,7 +1557,7 @@ def _save_white_light_diagnostics(
         bestfit_params_wl, transit_engine=context.transit_engine,
         param_method=context.param_method, t=context.data.wl_time,
         jaxoplanet_kernel=context.jaxoplanet_kernel, ld_profile=context.ld_profile,
-        surface_config=context.surface_config,
+        surface_config=context.surface_config, exposure=context._engine_wl_kw.get('exposure'),
     )
 
     if 'gp' in context.detrending_type:
@@ -1596,7 +1603,7 @@ def _save_white_light_diagnostics(
         bestfit_params_wl, transit_engine=context.transit_engine,
         param_method=context.param_method, t=t_masked,
         jaxoplanet_kernel=context.jaxoplanet_kernel, ld_profile=context.ld_profile,
-        surface_config=context.surface_config,
+        surface_config=context.surface_config, exposure=context._engine_wl_kw.get('exposure'),
     )
 
     # F = (1 + transit) * systematics, so detrending divides by the
@@ -1734,6 +1741,7 @@ def run_white_light_stage(context, *, posterior=None):
         "whitelight",
         {
             "config": _white_light_fingerprint_config(context.cfg),
+            "exposure_integration": exposure_identity(context._engine_wl_kw.get('exposure')),
             "time": context.data.wl_time,
             "flux": context.data.wl_flux,
             "flux_err": context.data.wl_flux_err,

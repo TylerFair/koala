@@ -13,6 +13,8 @@ from __future__ import annotations
 from typing import NamedTuple
 
 import jax
+
+from ..exposure import EXPOSURE_KEY
 import jax.numpy as jnp
 import numpy as np
 
@@ -102,6 +104,7 @@ def prepare_spot_light_curve_basis(
     spots: Sequence[Mapping[str, Any]],
     spot_degree: int = 8,
     order: int = 20,
+    exposure=None,
 ) -> SpotLightCurveBasis:
     """Prepare exact native templates for a fixed-geometry spotted transit.
 
@@ -132,6 +135,8 @@ def prepare_spot_light_curve_basis(
 
     def native_curve(contrasts):
         params = {**fixed, "stellar_spot_contrast": contrasts}
+        if exposure is not None:
+            params[EXPOSURE_KEY] = exposure
         return compute_surface_model(
             params,
             times,
@@ -171,6 +176,7 @@ def prepare_emission_light_curve_basis(
     *,
     model: str,
     order: int = 20,
+    exposure=None,
 ) -> EmissionLightCurveBasis:
     """Prepare exact native templates for fixed-geometry planet emission.
 
@@ -192,10 +198,13 @@ def prepare_emission_light_curve_basis(
         raise ValueError("emission-basis times must be a finite one-dimensional array.")
     times = jnp.asarray(times_host, dtype=jnp.float64)
 
-    def native_curve(depth):
+    def native_curve(depth, sample_times=times, integrate=True):
+        params = {**fixed, "eclipse_depth": depth}
+        if integrate and exposure is not None:
+            params[EXPOSURE_KEY] = exposure
         return compute_surface_model(
-            {**fixed, "eclipse_depth": depth},
-            times,
+            params,
+            sample_times,
             model="eclipse",
             order=order,
         )
@@ -212,11 +221,36 @@ def prepare_emission_light_curve_basis(
     from .surface import phase_curve_angle
 
     phi = phase_curve_angle(times, fixed["period"], fixed["t0"])
+    if exposure is None:
+        return EmissionLightCurveBasis(
+            baseline=baseline,
+            uniform=uniform,
+            phase_cos=uniform * (jnp.cos(phi) - 1.0),
+            phase_sin=uniform * jnp.sin(phi),
+        )
+    # Each phase column is the exposure average of E(t) times its phase
+    # factor, not the product of the averages.
+    from ..exposure import integrate_planet_signal
+
+    def phase_column(factor):
+        def instantaneous(sample_times):
+            visible = (native_curve(1.0, sample_times, False)
+                       - native_curve(0.0, sample_times, False))
+            angle = phase_curve_angle(sample_times, fixed["period"], fixed["t0"])
+            return visible * factor(angle)
+        geometry = {name: jnp.reshape(jnp.asarray(fixed[name]), ())
+                    for name in ("period", "t0", "a_rs", "b", "rors")}
+        return jax.block_until_ready(jax.jit(lambda: integrate_planet_signal(
+            instantaneous, times, exposure,
+            ecc=jnp.reshape(jnp.asarray(fixed.get("ecc", 0.0)), ()),
+            omega=jnp.reshape(jnp.asarray(fixed.get("omega", 0.0)), ()),
+            eclipse=True, **geometry))())
+
     return EmissionLightCurveBasis(
         baseline=baseline,
         uniform=uniform,
-        phase_cos=uniform * (jnp.cos(phi) - 1.0),
-        phase_sin=uniform * jnp.sin(phi),
+        phase_cos=phase_column(lambda angle: jnp.cos(angle) - 1.0),
+        phase_sin=phase_column(jnp.sin),
     )
 
 

@@ -14,6 +14,8 @@ import jax.numpy as jnp
 import numpy as np
 import yaml
 
+from models.exposure import exposure_identity, pad_window_duration
+
 from .batched import create_batched_model, BATCHED_CHANNEL_KWARGS
 from .fitting import SweepContext, _key
 from .grid import resolve_path
@@ -119,7 +121,7 @@ def _highres_ld_start(white, white_fixed, highres_fixed, channels, law, basis, f
     return _initial_ld(coefficients, law, basis, parameterization=parameterization, free=free)
 
 
-def _transit_window(t, medians):
+def _transit_window(t, medians, exposure=None):
     """Union of all fixed-geometry transit masks, including exact contacts."""
     from models.jaxoplanet.core import build_transit_phase_offsets
     active = np.zeros(len(t), dtype=bool)
@@ -127,6 +129,7 @@ def _transit_window(t, medians):
     axes = harmonica_a_rs_from_duration(medians['period_0'], medians['duration_0'],
                                       medians['b_0'], medians['rors_0'])
     durations = harmonica_duration_from_geometry(medians['period_0'], axes, medians['b_0'], np.sqrt(.5))
+    durations = pad_window_duration(np.asarray(durations), exposure)
     for period, epoch, duration in zip(medians['period_0'], medians['t0_0'], durations):
         offsets, _ = build_transit_phase_offsets(jnp.asarray(t), jnp.atleast_1d(period),
                                                 jnp.atleast_1d(epoch), jnp.atleast_1d(duration))
@@ -135,7 +138,7 @@ def _transit_window(t, medians):
     return tuple(np.flatnonzero(active).tolist())
 
 
-def _white_transit_window(t, parameter_priors):
+def _white_transit_window(t, parameter_priors, exposure=None):
     """Prove an epoch/duration envelope over the complete white-light prior.
 
     Fixed positive period is required. Unbounded or variable-period priors
@@ -155,7 +158,7 @@ def _white_transit_window(t, parameter_priors):
         return None
     t = np.asarray(t)
     midpoint = lower+(upper-lower)/2
-    half_width = (upper-lower)/2+max(0., longest)/2
+    half_width = (upper-lower)/2+max(0., float(pad_window_duration(longest, exposure)))/2
     if half_width >= period.value/2:
         return None
     offsets = np.mod(t-midpoint+period.value/2, period.value)-period.value/2
@@ -431,7 +434,9 @@ def run_batched_grid(manifest):
             if not np.array_equal(getattr(context.data, name), getattr(first.data, name)):
                 raise ValueError(f'Batched variant {name} observations differ.')
     source = Path(first.cfg['path']) / first.cfg.get('input_dir', '') / first.cfg.get('input_file', first.cfg.get('fits_file', ''))
+    exposure = first._engine_wl_kw.get('exposure')
     identity = dict(code=code_identity(), source=_file_digest(source),
+                    exposure=exposure_identity(exposure),
                     configs=[_file_digest(resolve_path(manifest, v['config'])) for v in spec['variants']])
     reports = dict(preparation_seconds=time.perf_counter()-started, groups=[], cache=sweep.stats)
     groups = {}
@@ -516,7 +521,7 @@ def run_batched_grid(manifest):
                     if site in initial and np.shape(value) == np.shape(initial[site][member]):
                         initial[site][member] = value
                         sweep.stats['warm_started_sites'] += 1
-        white_window = _white_transit_window(data.wl_time, first.planet_parameter_specs)
+        white_window = _white_transit_window(data.wl_time, first.planet_parameter_specs, exposure)
         white_window_options = {}
         if white_window and len(white_window) < len(data.wl_time):
             white_window_options['transit_window_indices'] = white_window
@@ -525,7 +530,8 @@ def run_batched_grid(manifest):
             parameter_priors=first.planet_parameter_specs, ld_uniform_basis=basis,
             ld_bounds=ld_bounds, power2_parameterization=parameterization,
             power2_quadrature_order=128, step_trend=step_trend,
-            step_parameterization=members[0].whitelight_trend_parameterization, **white_window_options)
+            step_parameterization=members[0].whitelight_trend_parameterization, exposure=exposure,
+            **white_window_options)
         fingerprint = _key((identity, indices, 'white', options('whitelight')))
         white, white_report = _sample(white_model, data.wl_time,
             np.full((count, len(data.wl_time)), data.wl_flux_err),
@@ -567,14 +573,15 @@ def run_batched_grid(manifest):
         builder_kwargs = dict(law=law, stage='highres', ld_uniform_basis=basis,
                               ld_bounds=ld_bounds,
                               power2_parameterization=parameterization, power2_quadrature_order=order,
-                              step_trend=step_trend,trend_basis=trend_basis,trend_bounds=trend_bounds)
+                              step_trend=step_trend,trend_basis=trend_basis,trend_bounds=trend_bounds,
+                              exposure=exposure)
         if trend_basis=='batman_normalized':
             from models.spectro_trends import normalized_trend_initial_values
             physical={name:np.repeat(np.median(np.asarray(white[name]),axis=0),channels)
                       for name in ('c','v','v2')}
             normalized=normalized_trend_initial_values(data.time,physical)
             hr_init['trend_coordinates']=np.stack([normalized['trend_'+name] for name in ('c','v','v2')],axis=-1)
-        window = (_transit_window(data.time, medians)
+        window = (_transit_window(data.time, medians, exposure)
                   if first.planet_parameter_specs['ecc'][0].value == 0 else tuple(range(len(data.time))))
         if window and len(window) < len(data.time):
             builder_kwargs['transit_window_indices'] = window

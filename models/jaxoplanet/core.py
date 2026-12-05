@@ -5,6 +5,7 @@ import numpy as np
 # Load transit_grid eagerly: its module-level power-2 projection calls
 # np.linalg.pinv, which fails if the first import happens inside a jit trace.
 from . import transit_grid as _transit_grid  # noqa: F401
+from ..exposure import EXPOSURE_KEY, integrate_planet_signal
 
 
 _TRANSIT_WINDOW_INDEX_KEY = "_transit_window_indices"
@@ -183,13 +184,23 @@ def _compute_transit_model_keplerian(params, t, *, kernel="stock"):
     ecc = jnp.broadcast_to(jnp.atleast_1d(params.get('ecc', 0.0)), values[0].shape)
     omega = jnp.broadcast_to(jnp.atleast_1d(params.get('omega', 0.0)), values[0].shape)
     circular = bool(params.get('_fixed_circular_orbit', False))
+    exposure = params.get(EXPOSURE_KEY)
     def one(period, t0, a_rs, b, rors, e, w):
-        distance, foreground = orbit_separation(t, period, t0, a_rs, b, e, w, circular=circular)
-        return jnp.where(foreground, _flux_at_separation(params, distance, rors, kernel), 0.)
+        def instantaneous(times):
+            distance, foreground = orbit_separation(times, period, t0, a_rs, b, e, w, circular=circular)
+            return jnp.where(foreground, _flux_at_separation(params, distance, rors, kernel), 0.)
+        if exposure is None:
+            return instantaneous(t)
+        return integrate_planet_signal(
+            instantaneous, t, exposure, period=period, t0=t0, a_rs=a_rs, b=b,
+            rors=rors, ecc=e, omega=w, circular=circular)
     return jnp.sum(jax.vmap(one)(*values, ecc, omega), axis=0)
 
 
 def _prepared_transit(params, t, kernel):
+    if params.get(EXPOSURE_KEY) is not None:
+        raise ValueError('Prepared cadence separations cannot be exposure-integrated; '
+                         'pass the orbit (a_rs, ecc, omega) instead.')
     separation = jnp.asarray(params['_transit_separation'], dtype=jnp.float64)
     radii = jnp.atleast_1d(params['rors'])
     if separation.shape != (radii.size, t.size):

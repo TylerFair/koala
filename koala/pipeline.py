@@ -940,6 +940,27 @@ def run(cfg, config_path=None, execution_context=None, *, prepare_only=False,
     debug("Data loaded.")
     debug(f"Data length: {data.time.shape}")
 
+    # Integrate every model over the exposure (default) or, with
+    # flags.exposure_integration: off, keep the instantaneous model.
+    from models.exposure import parse_exposure_setting, resolve_exposure_integration
+    from .readers import resolve_exposure_seconds
+    exposure_setting = parse_exposure_setting(flags.get('exposure_integration', 'auto'))
+    exposure = None
+    if exposure_setting != 'off':
+        exposure_seconds, _ = resolve_exposure_seconds(
+            cfg.get('exposure_time'), fits_file, data.wl_time)
+        exposure = resolve_exposure_integration(
+            exposure_setting, exposure_seconds, np.asarray(data.wl_time),
+            period=np.asarray(PERIOD_FIXED), a_rs=np.asarray(HARMONICA_A_RS),
+            b=np.asarray(PRIOR_B), rors=np.asarray(PRIOR_RPRS),
+            ecc=np.asarray(HARMONICA_ECC), omega=np.asarray(HARMONICA_OMEGA),
+            t0=np.asarray(PRIOR_T0), eclipse=uses_surface_model,
+            outline=transit_engine == 'harmonica', label=instrument_full_str, log=debug)
+    else:
+        info("Exposure integration is off: the model is evaluated at mid-exposure.")
+    _engine_wl_kw['exposure'] = exposure
+    _engine_spectro_kw['exposure'] = exposure
+
 
     white_light_context = SimpleNamespace(
         execution_context=execution_context, joint_member_products=white_light_posterior is not None,
