@@ -646,10 +646,19 @@ def _resolve_stage_vmap_width(
     stats = jax.devices()[0].memory_stats() or {}
     bytes_limit = int(stats.get('bytes_limit', 0))
     if bytes_limit <= 0:
-        raise ValueError(
-            "spectro_chunk_size='auto' requires a backend that reports "
-            "memory_stats()['bytes_limit']."
-        )
+        # CPU backends report no device memory limit. Use the documented CPU
+        # width instead: one channel per host device, or 40 on one device.
+        from .host_devices import REQUESTED_ENV
+        import os
+        width = int(os.environ.get(REQUESTED_ENV, 0) or 0) or 40
+        num_channels = int(context.get('num_channels', 0))
+        if num_channels > 0:
+            width = min(width, num_channels)
+            batches = (num_channels + width - 1) // width
+            width = (num_channels + batches - 1) // batches
+        debug(f"[spectro auto-width] stage={stage_name}: the backend reports no "
+              f"memory limit; using the CPU width of {width} channels.")
+        return width
     # Duration-grid interpolation is disabled for physical shared orbits.
     # Its measured smaller footprint must never size the direct evaluator.
     accelerated_long_cadence = False

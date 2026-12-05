@@ -110,3 +110,21 @@ def test_auto_width_budgets_all_four_chains(monkeypatch):
 
 def test_legacy_grid_flag_cannot_enable_an_unsafe_memory_estimate(monkeypatch):
     assert _prism_width(monkeypatch, {'spectro_transit_grid':'auto'}) == 4
+
+
+class _CpuDevice:
+    def memory_stats(self):
+        return None
+
+
+def test_auto_width_on_cpu_uses_host_device_width(monkeypatch):
+    # CPU backends report no bytes_limit; 'auto' used to raise here.
+    monkeypatch.setattr(config.jax, "devices", lambda: [_CpuDevice()])
+    monkeypatch.delenv("KOALA_CPU_HOST_DEVICES", raising=False)
+    kwargs = dict(num_cadences=1000, mcmc_kwargs={"num_samples": 100})
+    assert config._resolve_stage_vmap_width({}, "highres", "auto", **kwargs) == 40
+    assert config._resolve_stage_vmap_width(
+        {}, "highres", "auto", num_channels=42, **kwargs) == 21
+    monkeypatch.setenv("KOALA_CPU_HOST_DEVICES", "16")
+    assert config._resolve_stage_vmap_width(
+        {}, "highres", "auto", num_channels=40, **kwargs) == 14
