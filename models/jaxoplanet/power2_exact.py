@@ -45,10 +45,11 @@ def occulted_power2_moment(separation, radius, exponent, *, order=128):
     Inputs broadcast; radius and separation are nonnegative stellar units.
     Exponent must be nonnegative. Numerical precision requires JAX x64.
     """
-    z, r, alpha = jnp.broadcast_arrays(
-        jnp.abs(jnp.asarray(separation)), jnp.abs(jnp.asarray(radius)),
+    signed, r, alpha = jnp.broadcast_arrays(
+        jnp.asarray(separation), jnp.abs(jnp.asarray(radius)),
         jnp.asarray(exponent),
     )
+    z = jnp.abs(signed)
     active = (z < 1.0 + r) & (r > 0.0)
     full_star = r >= 1.0 + z
     central = z == 0.0
@@ -94,6 +95,13 @@ def occulted_power2_moment(separation, radius, exponent, *, order=128):
     central_moment = -total * jnp.expm1(
         (1.0 + alpha / 2.0) * jnp.log1p(-central_radius**2)
     )
+    # The z == 0 branch is constant in z, so autodiff gave d2/dz2 = 0 there.
+    # The moment is even in z with curvature (1/2) integral(laplacian mu^alpha)
+    # = pi r d(mu^alpha)/d(rho) at rho = r; add it as a term that is zero in
+    # value and first derivative at z = 0 but carries the second derivative.
+    central_curvature = -jnp.pi * alpha * central_radius**2 * jnp.exp(
+        (0.5 * alpha - 1.0) * jnp.log1p(-central_radius**2))
+    central_moment = central_moment + 0.5 * central_curvature * signed**2
     return jnp.where(full_star, total,
                      jnp.where(central, central_moment,
                                jnp.where(active, inner + moment, 0.0)))
