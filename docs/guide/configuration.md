@@ -166,8 +166,20 @@ exposure_time: 62.21   # WASP-39 b, G395H: 70 groups of 0.90156 s
 ```
 
 exoTEDRF files don't keep these headers, so set it for them.
-`flags.exposure_integration: off` goes back to the mid-time model.
-An integer sets the number of nodes per integration instead of choosing it from t_exp/τ_ingress.
+
+By default koala evaluates the model once per integration, at its mid-time, and builds the average from that value and the values at the four neighbouring integrations.
+The five weights average any quartic exactly, so away from the contact points the error depends on the sixth time derivative of the light curve and is far below 1e-8.
+At a contact the flux has a (t − t_c)^{3/2} kink, so the integrations within a margin of each contact are integrated properly instead: split at the contact and integrated in a variable that removes the kink.
+The margin comes from a bound on the error of the five-integration rule, worked out from the size of the kink (planet size, orbital speed, limb intensity) and the distance to the contact.
+It is set so that the error stays below `flags.exposure_tolerance`, 1e-8 in relative flux by default.
+For WASP-39 b with 62 s integrations that means 36 of the 463 integrations near the four contacts; everything else costs one evaluation.
+The log gives the margin and the number of integrations treated near the contacts.
+
+`flags.exposure_integration: full` integrates every integration with 2 to 4 Gauss–Legendre nodes, chosen from t_exp/τ_ingress, plus the same treatment at the contacts.
+It agrees with a converged integral to better than 1e-9, but is slower.
+An integer sets the number of nodes per integration of the full rule, and `off` goes back to the mid-time model.
+Harmonica outlines that are not circular always use `full`.
+Trends are not averaged: the average of a polynomial or exponential trend over an integration is the same kind of trend with different coefficients.
 
 ## Where and how it runs
 

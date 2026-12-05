@@ -115,7 +115,8 @@ In the channel fits, the polynomial coefficients have uniform(−10, 10) priors 
 | `spectro_fixed_timescale_trends` | `true` | keep the white-light ramp timescale in the channel fits |
 | `spectro_trend_basis` | | `elapsed_days` to put channel polynomial priors on time since the first integration |
 | `spectro_trend_bounds` | | per-coefficient `[low, high]` bounds for the channel trends, for example `A_jump: [-10, 10]` |
-| `exposure_integration` | `auto` | average the model over each exposure; `off` uses the mid-time flux, an integer fixes the nodes per integration |
+| `exposure_integration` | `auto` | average the model over each exposure: `auto` evaluates once per integration and integrates near the contacts, to `exposure_tolerance`; `full` integrates every integration; `off` uses the mid-time flux; an integer fixes the nodes per integration of the full rule |
+| `exposure_tolerance` | `1e-8` | largest error in relative flux allowed for `exposure_integration: auto`; smaller values widen the margin around each contact |
 | `trend_inference` | `sampled_uniform` | `gaussian_marginalized` integrates the linear trend coefficients analytically under Gaussian priors |
 | `trend_prior_scale` | 0.1 | the width of those Gaussian priors |
 | `spectro_free_t0` | `false` | fit a transit time in every channel, see [timing spectra](../case_studies/timing_spectra.md) |

@@ -2,7 +2,9 @@
 
 The reference integrates koala's own instantaneous model with an independent
 contact search and plain composite Gauss-Legendre quadrature
-(tests/reference_exposure_integration.py).  The gate is 1e-9 in flux.
+(tests/reference_exposure_integration.py).  The gate is 1e-9 in flux for the
+full rule and the selective rule at tolerance 1e-9, and the tolerance itself
+for the default selective rule (1e-8).
 """
 import os
 
@@ -18,15 +20,24 @@ import numpyro
 import pytest
 
 from models.exposure import (
+    DEFAULT_TOLERANCE,
     EXPOSURE_KEY,
     ExposureIntegration,
+    _EVEN_ERROR,
+    _TABLE_START,
+    _TABLE_STEP,
+    _UNEVEN_ERROR,
     auto_settings,
+    cadence_stencil,
+    exposure_for_times,
     ingress_duration,
     max_contact_cadences,
     orbit_contact_times,
     pad_window_duration,
     parse_exposure_setting,
+    parse_exposure_tolerance,
     resolve_exposure_integration,
+    selective_capacity,
 )
 from models.jaxoplanet.core import build_transit_window_indices, compute_transit_model
 from reference_exposure_integration import contact_times_numpy, integrate_reference
@@ -54,11 +65,16 @@ def _cadences(contacts, exposure_days, period):
     return np.sort(np.concatenate(near + [span, [0.0, 0.3 * period]]))
 
 
-def _spec(params, exposure_seconds, t, period, **options):
-    """The automatic setting koala would choose for this geometry and cadence."""
+# (setting, tolerance, gate): the full rule, the default selective rule, and
+# the selective rule asked for 1e-9.
+RULES = [("full", None, GATE), ("auto", None, DEFAULT_TOLERANCE), ("auto", 1e-9, GATE)]
+
+
+def _spec(params, exposure_seconds, t, period, setting="auto", **options):
+    """The setting koala would choose for this geometry and cadence."""
     value = lambda name, default=0.0: float(np.ravel(params.get(name, default))[0])
     return resolve_exposure_integration(
-        "auto", exposure_seconds, np.asarray(t), period=period, a_rs=value("a_rs"),
+        setting, exposure_seconds, np.asarray(t), period=period, a_rs=value("a_rs"),
         b=value("b"), rors=value("rors"), ecc=value("ecc"), omega=value("omega"),
         t0=value("t0"), log=lambda *_: None, **options)
 
@@ -95,23 +111,28 @@ def test_quadratic_parity_against_reference_integral(geometry, exposure_seconds)
     params = _params(period, a_rs, b, rors)
     contacts = contact_times_numpy(period, 0.0, a_rs, b, rors)
     days = exposure_seconds / DAY
-    # Exposures that straddle, touch or just miss every contact, every
-    # cadence re-integrated with the contact-split rule.
+    # Exposures that straddle, touch or just miss every contact.
     t = _cadences(contacts, days, period)
     reference = _reference(params, t, days, contacts, period)
-    spec = _spec(params, exposure_seconds, t, period)
-    assert spec.refine_cadences == t.size
-    flux = compute_transit_model({**params, EXPOSURE_KEY: spec}, jnp.asarray(t))
-    assert np.max(np.abs(np.asarray(flux) - reference)) <= GATE
-    # Contiguous cadences with the automatic static bound on refined cadences.
+    full = _spec(params, exposure_seconds, t, period, "full")
+    assert full.refine_cadences == t.size
+    for setting, tolerance, gate in RULES:
+        spec = _spec(params, exposure_seconds, t, period, setting, tolerance=tolerance)
+        flux = compute_transit_model({**params, EXPOSURE_KEY: spec}, jnp.asarray(t))
+        assert np.max(np.abs(np.asarray(flux) - reference)) <= gate, (setting, tolerance)
+    # Contiguous cadences with the automatic static bounds.
     if exposure_seconds < 10.0:
         return  # covered by the dense set; keeps the CPU test short
     for grid in _regular_grids(contacts, days):
-        spec = _spec(params, exposure_seconds, grid, period)
-        assert spec.refine_cadences < grid.size
         reference = _reference(params, grid, days, contacts, period)
-        flux = compute_transit_model({**params, EXPOSURE_KEY: spec}, jnp.asarray(grid))
-        assert np.max(np.abs(np.asarray(flux) - reference)) <= GATE
+        for setting, tolerance, gate in RULES:
+            spec = _spec(params, exposure_seconds, grid, period, setting, tolerance=tolerance)
+            if setting == "full":
+                assert spec.refine_cadences < grid.size
+            evaluate = jax.jit(lambda x, spec=spec: compute_transit_model(
+                {**params, EXPOSURE_KEY: spec}, x))  # traced time axis
+            flux = evaluate(jnp.asarray(grid))
+            assert np.max(np.abs(np.asarray(flux) - reference)) <= gate, (setting, tolerance)
 
 
 @pytest.mark.parametrize("exposure_seconds", [10.0, 150.0])
@@ -125,11 +146,14 @@ def test_power2_and_high_order_laws_match_reference(exposure_seconds):
                 _ld_profile="power2"),
         _params(period, a_rs, b, rors, u=(0.4, 0.1, -0.05, 0.02), _jaxoplanet_kernel="stock"),
     ]
+    grid = _regular_grids(contacts, days, phases=1)[0]
     for params in cases:
-        reference = _reference(params, t, days, contacts, period)
-        spec = _spec(params, exposure_seconds, t, period)
-        flux = compute_transit_model({**params, EXPOSURE_KEY: spec}, jnp.asarray(t))
-        assert np.max(np.abs(np.asarray(flux) - reference)) <= GATE
+        for times in (t, grid):
+            reference = _reference(params, times, days, contacts, period)
+            for setting, tolerance, gate in RULES:
+                spec = _spec(params, exposure_seconds, times, period, setting, tolerance=tolerance)
+                flux = compute_transit_model({**params, EXPOSURE_KEY: spec}, jnp.asarray(times))
+                assert np.max(np.abs(np.asarray(flux) - reference)) <= gate, (setting, tolerance)
 
 
 def test_eccentric_orbit_contacts_and_parity():
@@ -141,10 +165,12 @@ def test_eccentric_orbit_contacts_and_parity():
     params = _params(period, a_rs, b, rors, ecc=ecc, omega=omega)
     days = 120.0 / DAY
     t = _cadences(expected, days, period)
-    reference = _reference(params, t, days, expected, period)
-    flux = compute_transit_model({**params, EXPOSURE_KEY: _spec(params, 120.0, t, period)},
-                                 jnp.asarray(t))
-    assert np.max(np.abs(np.asarray(flux) - reference)) <= GATE
+    for times in (t, _regular_grids(expected, days, phases=1)[0]):
+        reference = _reference(params, times, days, expected, period)
+        for setting, tolerance, gate in RULES:
+            spec = _spec(params, 120.0, times, period, setting, tolerance=tolerance)
+            flux = compute_transit_model({**params, EXPOSURE_KEY: spec}, jnp.asarray(times))
+            assert np.max(np.abs(np.asarray(flux) - reference)) <= gate, (setting, tolerance)
 
 
 def test_eclipse_and_phase_curve_match_reference():
@@ -153,25 +179,38 @@ def test_eclipse_and_phase_curve_match_reference():
     days = 60.0 / DAY
     # Transit and eclipse contacts, foreground and background.
     contacts = contact_times_numpy(period, 0.0, a_rs, b, rors, eclipse=True)
-    t = _cadences(contacts, days, period)
+    grids = (_cadences(contacts, days, period), np.arange(-0.15, 0.5 * period + 0.15, 1.03 * days))
     for model in ("eclipse", "phase_curve"):
         params = dict(period=period, t0=0.0, a_rs=a_rs, b=b, rors=rors, u=jnp.array([0.3, 0.2]),
                       eclipse_depth=800e-6, phase_c1=300e-6, phase_d1=-50e-6)
         evaluate = lambda p, times, model=model: compute_surface_model(p, times, model=model)
-        reference = _reference(params, t, days, contacts, period, evaluate)
-        spec = _spec(params, 60.0, t, period, eclipse=True)
-        flux = compute_surface_model({**params, EXPOSURE_KEY: spec}, jnp.asarray(t), model=model)
-        assert np.max(np.abs(np.asarray(flux) - reference)) <= GATE
+        for t in grids:
+            reference = _reference(params, t, days, contacts, period, evaluate)
+            for setting, tolerance, gate in RULES:
+                spec = _spec(params, 60.0, t, period, setting, eclipse=True, tolerance=tolerance)
+                flux = compute_surface_model({**params, EXPOSURE_KEY: spec}, jnp.asarray(t),
+                                             model=model)
+                assert np.max(np.abs(np.asarray(flux) - reference)) <= gate, (model, setting)
 
 
 def test_gradients_match_finite_differences_of_reference():
     period, a_rs, b, rors = 4.055, 11.4, 0.45, 0.146
     days = 64.0 / DAY
     contacts = contact_times_numpy(period, 0.0, a_rs, b, rors)
-    t = _cadences(contacts, days, period)
-    weights = np.cos(np.arange(t.size))  # a generic linear functional of the curve
     base = _params(period, a_rs, b, rors)
-    spec = _spec(base, 64.0, t, period)
+    # The full rule's gradient matches to 1e-7; the selective rule's gradient
+    # is that of an approximation good to 1e-8 in flux, whose error varies on
+    # the time scale of an exposure, so it is held to a looser 2e-6.
+    for t, setting, atol, rtol in ((_cadences(contacts, days, period), "full", 1e-7, 1e-6),
+                                   (_regular_grids(contacts, days, phases=1)[0], "auto",
+                                    2e-6, 1e-5)):
+        _check_gradients(base, t, days, period, _spec(base, 64.0, t, period, setting),
+                         atol, rtol)
+
+
+def _check_gradients(base, t, days, period, spec, atol, rtol):
+    b, rors, a_rs = (float(base[name][0]) for name in ("b", "rors", "a_rs"))
+    weights = np.cos(np.arange(t.size))  # a generic linear functional of the curve
 
     def loss(theta):
         params = {**base, "b": theta[0:1], "rors": theta[1:2], "a_rs": theta[2:3],
@@ -191,7 +230,7 @@ def test_gradients_match_finite_differences_of_reference():
             shifted = contact_times_numpy(period, x[3], x[2], x[0], x[1])
             values.append(np.sum(weights * _reference(params, t, days, shifted, period)))
         numeric = (values[0] - values[1]) / (2 * step)
-        assert abs(gradient[index] - numeric) <= 1e-7 + 1e-6 * abs(numeric), index
+        assert abs(gradient[index] - numeric) <= atol + rtol * abs(numeric), index
 
 
 def test_integration_changes_the_model_as_expected():
@@ -322,19 +361,48 @@ def test_settings_and_resolution():
         ExposureIntegration(0.0)
     with pytest.raises(ValueError):
         ExposureIntegration(64.0)  # seconds passed instead of days
+    assert parse_exposure_setting("Full") == "full"
+    assert parse_exposure_tolerance(None) == DEFAULT_TOLERANCE == 1e-8
+    assert parse_exposure_tolerance("1e-9") == 1e-9
+    for bad in (0.0, -1e-8, 1.0, float("nan")):
+        with pytest.raises(ValueError):
+            parse_exposure_tolerance(bad)
     t = np.arange(0.0, 0.3, 64 / DAY)
-    spec = resolve_exposure_integration("auto", 64.0, t, period=4.055, a_rs=11.4, b=0.45,
+    spec = resolve_exposure_integration("full", 64.0, t, period=4.055, a_rs=11.4, b=0.45,
                                         rors=0.146, t0=0.15)
+    assert not spec.selective
     assert (spec.nodes, spec.split_nodes, spec.split_contacts) == (3, 5, 1)
     assert (spec.refine_cadences, spec.split_cadences) == (28, 4)
     assert auto_settings(0.0009)[:2] == (2, 4)
     assert auto_settings(2.0)[3] == 2
-    eclipse = resolve_exposure_integration("auto", 64.0, t, period=4.055, a_rs=11.4, b=0.45,
+    eclipse = resolve_exposure_integration("full", 64.0, t, period=4.055, a_rs=11.4, b=0.45,
                                            rors=0.146, t0=0.15, eclipse=True)
     assert eclipse.refine_cadences == 28  # no eclipse within 0.3 d of this transit
-    unknown = resolve_exposure_integration("auto", 64.0, t, period=4.055, a_rs=11.4, b=0.45,
+    unknown = resolve_exposure_integration("full", 64.0, t, period=4.055, a_rs=11.4, b=0.45,
                                            rors=0.146)
     assert unknown.refine_cadences == 4 * 2 * 7  # bounded from the span alone
+    # The default: one evaluation per cadence, and the contact rule for the
+    # cadences within 2.5 exposures (beyond their neighbours) of a contact.
+    # With 64 s exposures on a 64 s cadence a contact on a shared edge lies in
+    # two exposures (4 x 2 split) and two more cadences lie within one
+    # exposure (4 x 2 close); beyond that 8 cadences for each inner contact
+    # and 4 on the inner side of each outer one (the transit is exactly zero
+    # outside), 2 x 8 + 2 x 4 = 24.
+    auto = resolve_exposure_integration("auto", 64.0, t, period=4.055, a_rs=11.4, b=0.45,
+                                        rors=0.146, t0=0.15)
+    assert auto.selective and auto.tolerance == 1e-8 and auto.contacts == 4
+    assert (auto.margin, auto.near_nodes, auto.close_nodes, auto.split_nodes) == (2.5, 3, 4, 4)
+    assert (auto.refine_cadences, auto.split_cadences, auto.close_cadences) == (40, 8, 8)
+    assert auto.outer_contacts and auto.refine_two_sided == 16 + 4 * 8
+    tight = resolve_exposure_integration("auto", 64.0, t, period=4.055, a_rs=11.4, b=0.45,
+                                         rors=0.146, t0=0.15, tolerance=1e-9)
+    assert tight.margin > auto.margin and tight.near_nodes == 4 and tight.close_nodes is None
+    long = resolve_exposure_integration("auto", 300.0, t, period=4.055, a_rs=11.4, b=0.45,
+                                        rors=0.146, t0=0.15)
+    assert long.near_nodes == 4 and long.close_nodes is None and long.split_nodes == 6
+    outline = resolve_exposure_integration("auto", 64.0, t, period=4.055, a_rs=11.4, b=0.45,
+                                           rors=0.146, t0=0.15, outline=True)
+    assert not outline.selective
     assert resolve_exposure_integration("off", 64.0, t, period=4.055, a_rs=11.4, b=0.45,
                                         rors=0.146) is None
     with pytest.raises(ValueError, match="positive"):
@@ -402,3 +470,73 @@ def test_batman_supersampled_light_curves_agree_as_well_as_instantaneous_ones():
     assert floor < 1e-8
     assert np.max(np.abs(koala_integrated - integrated)) <= floor + GATE
     assert np.max(np.abs(koala_integrated - koala_instantaneous)) > 1e-5  # a real effect
+
+
+def test_five_cadence_rule_averages_quartics_exactly():
+    rng = np.random.default_rng(3)
+    half = 0.5 * 64.0 / DAY
+    for t in (np.arange(40) * 1.03 * 2 * half, np.sort(rng.uniform(0, 80 * half, 40)),
+              np.delete(np.arange(40) * 2 * half, [10, 11, 25])):
+        weights, index, reach, valid, even = (np.asarray(v) for v in cadence_stencil(t, half))
+        coefficients = rng.normal(size=5)
+        poly = lambda x: np.polyval(coefficients, (x - t[0]) / (40 * half))
+        exact = np.array([np.polynomial.legendre.leggauss(5)[1] @ poly(c + half *
+                          np.polynomial.legendre.leggauss(5)[0]) / 2 for c in t])
+        estimate = np.sum(weights * poly(t[index]), axis=1)
+        np.testing.assert_allclose(estimate[valid], exact[valid], rtol=0, atol=1e-12)
+        assert np.all(np.sum(np.abs(weights[valid]), axis=1) <= 3.0 + 1e-12)
+    # Uniform grids get symmetric neighbours away from the ends.
+    _, _, _, valid, even = cadence_stencil(np.arange(30) * 2 * half, half)
+    assert np.all(np.asarray(valid)) and np.all(np.asarray(even)[2:-2])
+
+
+def test_error_table_bounds_the_unit_contact_term():
+    # Recompute a subset of the embedded table: the five-cadence error for
+    # (t - t_c)_+^{3/2} in units of t_exp, on uniform, end and gap grids.
+    def box(c):
+        a, b = np.maximum(c - 0.5, 0.0), np.maximum(c + 0.5, 0.0)
+        return 0.4 * (b ** 2.5 - a ** 2.5)
+
+    table = {True: np.asarray(_EVEN_ERROR), False: np.asarray(_UNEVEN_ERROR)}
+    worst = 0.0
+    for spacing in (0.3, 1.0, 1.03, 1.5, 2.0):
+        for phase in np.linspace(0.0, 1.0, 7, endpoint=False):
+            base = (np.arange(-30, 31) + phase) * spacing
+            grids = [base, base[:28], base[33:], np.delete(base, [31])] if spacing <= 1.5 else [base]
+            for t in grids:
+                weights, index, reach, valid, even = (np.asarray(v) for v in cadence_stencil(t, 0.5))
+                for sign in (1.0, -1.0):
+                    x = sign * t
+                    g = np.where(x > 0, np.abs(x) ** 1.5, 0.0)
+                    error = np.abs(np.sum(weights * g[index], axis=1) - box(x))
+                    clearance = np.abs(t) - np.maximum(reach, 0.5)
+                    position = np.floor((clearance - _TABLE_START) / _TABLE_STEP).astype(int)
+                    usable = valid & (position >= 0) & (np.abs(t) < 20)
+                    for e, k, cls in zip(error[usable], position[usable], even[usable]):
+                        bound = table[bool(cls)][min(k, table[bool(cls)].size - 1)]
+                        worst = max(worst, e / bound)
+    assert worst <= 1.0
+
+
+def test_selective_capacity_covers_clipped_axes_and_matches_full_rule():
+    period, a_rs, b, rors = 4.055, 11.4, 0.45, 0.146
+    params = _params(period, a_rs, b, rors)
+    days = 64.0 / DAY
+    contacts = contact_times_numpy(period, 0.0, a_rs, b, rors)
+    grid = _regular_grids(contacts, days, phases=1)[0]
+    spec = _spec(params, 64.0, grid, period)
+    # Clip cadences next to every contact, as an outlier cut would.
+    nearest = [int(np.argmin(np.abs(grid - c))) for c in contacts]
+    clipped = np.delete(grid, sorted({i + k for i in nearest for k in (-3, 1)}))
+    resized = exposure_for_times(spec, clipped)
+    assert resized.refine_cadences > spec.refine_cadences
+    assert selective_capacity(resized, clipped)[0] == resized.refine_cadences
+    reference = _reference(params, clipped, days, contacts, period)
+    traced = jax.jit(lambda x: compute_transit_model({**params, EXPOSURE_KEY: resized}, x))
+    for flux in (traced(jnp.asarray(clipped)),
+                 compute_transit_model({**params, EXPOSURE_KEY: spec}, clipped)):  # concrete axis
+        assert np.max(np.abs(np.asarray(flux) - reference)) <= DEFAULT_TOLERANCE
+    full = _spec(params, 64.0, clipped, period, "full")
+    exact = compute_transit_model({**params, EXPOSURE_KEY: full}, jnp.asarray(clipped))
+    selective = compute_transit_model({**params, EXPOSURE_KEY: spec}, clipped)
+    assert np.max(np.abs(np.asarray(exact) - np.asarray(selective))) <= DEFAULT_TOLERANCE
