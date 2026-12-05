@@ -2,6 +2,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from ..exposure import EXPOSURE_KEY, integrate_planet_signal
+
 HARMONICA_MISSING = (
     "transit_engine: harmonica needs Harmonica, which isn't installed with koala by default. "
     "It needs a C++ compiler; from the koala folder, install it with\n"
@@ -358,6 +360,23 @@ def compute_transit_model_harmonica_batched(params, t):
         cos_is = harmonica_cos_i_from_geometry(bs, a_rss, ecc=eccs, omega=omegas)
         incs = jnp.arccos(jnp.clip(cos_is, 0.0, 1.0 - 1e-9))
 
+    exposure = params.get(EXPOSURE_KEY)
+    if exposure is not None:
+        # Every channel has its own contacts, so integrate lane by lane.
+        lane_ld = ({"c_ld": c_ld, "alpha_ld": alpha_ld} if ld_profile == "power2"
+                   else {"u1_ld": u1_ld, "u2_ld": u2_ld})
+
+        def lane(radius, ld, odd, lane_times):
+            lane_params = {
+                "period": periods, "t0": t0s, "a_rs": a_rss, "ecc": eccs,
+                "omega": omegas, "inc": incs, "rors": radius,
+                EXPOSURE_KEY: exposure, **ld, **odd,
+            }
+            return compute_transit_model_harmonica(lane_params, lane_times)
+
+        return jax.vmap(lane, in_axes=(0, 0, 0, 0 if raw_times.ndim == 2 else None))(
+            rorss, lane_ld, odd_coeffs, raw_times)
+
     def get_lc_batched(period, t0, rors, a_rs, ecc, omega, inc, *odd_args):
         coeff_map = {
             name: coeff
@@ -442,6 +461,7 @@ def compute_transit_model_harmonica(params, t):
         cos_is = harmonica_cos_i_from_geometry(bs, a_rss, ecc=eccs, omega=omegas)
         incs = jnp.arccos(jnp.clip(cos_is, 0.0, 1.0 - 1e-9))
     ld_profile = "quadratic" if "u1_ld" in params else "power2"
+    exposure = params.get(EXPOSURE_KEY)
 
     def get_lc(period, t0, rors, a_rs, ecc, omega, inc, *odd_args):
         coeff_map = {
@@ -449,6 +469,21 @@ def compute_transit_model_harmonica(params, t):
             for (name, _order), coeff in zip(active_odd_specs, odd_args)
         }
         r = _build_harmonica_r_vector(rors, coeff_map, highest_order)
+        if exposure is None:
+            return instantaneous(t, period, t0, a_rs, ecc, omega, inc, r)
+        # The outline spans radii r0 -/+ sum|r_k|; its contacts lie between
+        # the circular contacts of those two radii, so both sets anchor the
+        # quadrature.
+        extent = jnp.sum(jnp.abs(r[1:]))
+        r_max, r_min = r[0] + extent, jnp.maximum(r[0] - extent, 0.0)
+        b = harmonica_impact_param_from_cos_i(jnp.cos(inc), a_rs, ecc, omega)
+        return integrate_planet_signal(
+            lambda times: instantaneous(times, period, t0, a_rs, ecc, omega, inc, r),
+            t, exposure, period=period, t0=t0, a_rs=a_rs, b=b, rors=r[0],
+            ecc=ecc, omega=omega,
+            radii=(1.0 + r_max, 1.0 + r_min, jnp.abs(1.0 - r_min), jnp.abs(1.0 - r_max)))
+
+    def instantaneous(t, period, t0, a_rs, ecc, omega, inc, r):
         if ld_profile == "power2":
             flux = harmonica_transit_power2_ld(
                 t,

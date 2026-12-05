@@ -143,7 +143,7 @@ def _surface_polynomial_ld(u, ld_profile):
 
 def _prepare_fixed_surface_basis(
     surface_config, t, u, *, period, t0, a_rs, b, rors, ecc, omega,
-    ld_profile="quadratic",
+    ld_profile="quadratic", exposure=None,
 ):
     """Precompute an exact native linear basis for a fixed surface model."""
     from models.configuration_support import validate_power2_support
@@ -180,10 +180,10 @@ def _prepare_fixed_surface_basis(
         fixed = {**base, "u": coefficients}
         if spots:
             return prepare_spot_light_curve_basis(
-                fixed, t, spots=spots
+                fixed, t, spots=spots, exposure=exposure
             )
         return prepare_emission_light_curve_basis(
-            fixed, t, model=model
+            fixed, t, model=model, exposure=exposure
         )
 
     def stack_bases(bases):
@@ -340,8 +340,12 @@ def _select_transit_eval_params(
     ld_profile=None,
     transit_window_optimization="off",
     surface_config=None,
+    exposure=None,
 ):
     out = dict(params)
+    if exposure is not None:
+        from models.exposure import EXPOSURE_KEY
+        out[EXPOSURE_KEY] = exposure
     if transit_engine != 'jaxoplanet':
         return out
     if param_method == 'a_rs':

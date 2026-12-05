@@ -323,3 +323,88 @@ def read_spectra(path, input_format='auto', order=None, **kwargs):
     info(f'  {len(time)} integrations over {np.ptp(time) * 24:.1f} hours, '
          f'{len(wave)} wavelength columns from {np.nanmin(wave):.2f} to {np.nanmax(wave):.2f} µm')
     return fmt, arrays
+
+
+# --------------------------------------------------------------------------- #
+# Exposure time
+# --------------------------------------------------------------------------- #
+def _exposure_from_mapping(header):
+    """Effective integration time (s) from JWST keywords, or None.
+
+    ``EFFINTTM`` is the effective integration time. Otherwise the slope of an
+    up-the-ramp fit spans the first to last group read, ``(NGROUPS - 1) *
+    TGROUP``.
+    """
+    def number(key):
+        try:
+            value = float(header[key])
+        except (KeyError, TypeError, ValueError):
+            return None
+        return value if np.isfinite(value) and value > 0 else None
+
+    effective = number('EFFINTTM')
+    if effective is not None:
+        return effective
+    groups, group_time = number('NGROUPS'), number('TGROUP')
+    if groups is not None and group_time is not None and groups > 1:
+        return (groups - 1.0) * group_time
+    return None
+
+
+def read_exposure_time(path):
+    """Exposure time in seconds recorded in an extracted product, or None.
+
+    exoTEDRF spectra files do not carry the JWST exposure keywords, so this
+    usually returns None for them; Eureka! and other products that keep the
+    original headers or attributes are read when they do.
+    """
+    path = str(path)
+    try:
+        if path.lower().endswith(('.fits', '.fit', '.fits.gz')):
+            with fits.open(path) as hdul:
+                for hdu in hdul:
+                    value = _exposure_from_mapping(hdu.header)
+                    if value is not None:
+                        return value
+        elif path.lower().endswith(('.h5', '.hdf5')):
+            import h5py
+            with h5py.File(path, 'r') as handle:
+                value = _exposure_from_mapping(dict(handle.attrs))
+                if value is not None:
+                    return value
+    except (OSError, ImportError, KeyError, ValueError):
+        return None
+    return None
+
+
+def resolve_exposure_seconds(configured, path, time):
+    """Exposure time (s): configuration, then product header, then cadence.
+
+    The cadence fallback is the median spacing between integration
+    mid-times. It is an upper bound (it includes the reset frames), so it is
+    reported loudly; set ``exposure_time`` when the header value is known.
+    """
+    if configured is not None:
+        value = float(configured)
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError('exposure_time must be a positive number of seconds.')
+        debug(f'Exposure time {value:.6g} s from the configuration.')
+        return value, 'config'
+    value = read_exposure_time(path)
+    if value is not None:
+        debug(f'Exposure time {value:.6g} s from the input product header.')
+        return value, 'header'
+    times = np.sort(np.asarray(time, dtype=np.float64).ravel())
+    spacing = np.diff(times)
+    spacing = spacing[spacing > 0]
+    if spacing.size == 0:
+        raise ValueError('Cannot infer an exposure time from fewer than two integrations; '
+                         'set exposure_time (seconds).')
+    value = float(np.median(spacing) * 86400.0)
+    import warnings
+    warnings.warn(
+        f'No exposure time in the configuration or the input header, so koala uses the '
+        f'median cadence, {value:.6g} s. The cadence includes the reset frames and slightly '
+        f'overestimates the exposure. Set exposure_time to (NGROUPS - 1) x TGROUP.',
+        stacklevel=2)
+    return value, 'cadence'

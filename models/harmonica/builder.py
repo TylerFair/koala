@@ -2,6 +2,8 @@
 import numpy as np
 import jax.numpy as jnp
 import numpyro
+
+from ..exposure import EXPOSURE_KEY
 import numpyro.distributions as dist
 
 from .core import (
@@ -102,7 +104,8 @@ def create_whitelight_model(detrend_type='linear', n_planets=1, ld_mode='gaussia
                             gp_assume_sorted=False, parameter_priors=None,
                             ld_parameterization='coefficients', trend_priors=None,
                             gaussian_ld_width=GAUSSIAN_LD_WIDTH,
-                            ld_uniform_basis='coefficients', ld_uniform_coefficient_bounds=(0., 1.)):
+                            ld_uniform_basis='coefficients', ld_uniform_coefficient_bounds=(0., 1.),
+                            exposure=None):
     """Harmonica white-light model with power-2 or fixed quadratic LD.
 
     Geometry sites come from ``parameter_priors`` (one
@@ -191,6 +194,8 @@ def create_whitelight_model(detrend_type='linear', n_planets=1, ld_mode='gaussia
             step_width_mode, two_spot_ordering, trend_priors=trend_priors,
         ))
 
+        if exposure is not None:
+            params[EXPOSURE_KEY] = exposure
         transit_signal = compute_transit_model_harmonica(params, t)
         t_norm = t - jnp.min(t)
         if detrend_type == 'none':
@@ -235,7 +240,8 @@ def create_vectorized_model(detrend_type='linear', ld_mode='gaussian', trend_mod
                             odd_frac_sigma=0.1, ld_profile='power2',
                             ld_parameterization='coefficients', trend_basis='elapsed_days',
                             trend_bounds=None, gaussian_ld_width=GAUSSIAN_LD_WIDTH,
-                            ld_uniform_basis='coefficients', ld_uniform_coefficient_bounds=(0., 1.)):
+                            ld_uniform_basis='coefficients', ld_uniform_coefficient_bounds=(0., 1.),
+                            exposure=None):
     """Harmonica spectroscopic model with WL-fixed geometry and per-channel asymmetry."""
     if trend_mode!='free':
         raise ValueError('Harmonica spectral trends require trend_mode=free; use jaxoplanet for fixed or Gaussian-integrated coefficients.')
@@ -438,6 +444,8 @@ def create_vectorized_model(detrend_type='linear', ld_mode='gaussian', trend_mod
         else:
             harmonica_params.update({"u1_ld": u1, "u2_ld": u2})
         harmonica_params.update({_name: odd_sampled[_name] for _name, _ in odd_specs})
+        if exposure is not None:
+            harmonica_params[EXPOSURE_KEY] = exposure
         transit_sig = compute_transit_model_harmonica_batched(harmonica_params, t)
 
         t_norm = t - jnp.min(t)

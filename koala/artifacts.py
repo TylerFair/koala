@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import uuid
+import dataclasses
 from dataclasses import dataclass
 import jax
 import numpy as np
@@ -38,6 +39,12 @@ def _update_checkpoint_hash(hasher, value):
         for item in value:
             _update_checkpoint_hash(hasher, item)
         hasher.update(b"]")
+        return
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        # Static model settings such as ExposureIntegration: hash their
+        # fields, never the object's memory address.
+        hasher.update(f"dataclass:{type(value).__qualname__}".encode("utf-8"))
+        _update_checkpoint_hash(hasher, dataclasses.asdict(value))
         return
     if callable(value):
         identity = (

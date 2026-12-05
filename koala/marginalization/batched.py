@@ -16,6 +16,7 @@ import numpyro.distributions as dist
 
 from models.jaxoplanet.core import compute_transit_model, build_transit_phase_offsets
 from models.priors import sample_parameter
+from models.exposure import EXPOSURE_KEY
 
 
 def create_batched_model(*, law="quadratic", stage="highres", parameter_priors=None,
@@ -23,7 +24,8 @@ def create_batched_model(*, law="quadratic", stage="highres", parameter_priors=N
                          power2_grid_nodes=None, power2_parameterization='coefficients',
                          transit_window_indices=None, power2_table_shape=None,
                          power2_quadrature_order=128, step_trend=False,
-                         step_parameterization='cadence',trend_basis='elapsed_days',trend_bounds=None):
+                         step_parameterization='cadence',trend_basis='elapsed_days',trend_bounds=None,
+                         exposure=None):
     from models.spectro_trends import validate_spectral_trend_bounds
     trend_bounds=validate_spectral_trend_bounds(trend_bounds)
     if trend_basis not in {'elapsed_days','batman_normalized'}:
@@ -232,6 +234,8 @@ def create_batched_model(*, law="quadratic", stage="highres", parameter_priors=N
                     # small factors once, without copying them into each lane.
                     table['coefficients'] = jnp.zeros(power2_table_shape, dtype=jnp.uint8)
                     params.update(_power2_table=table, _power2_table_strict_fallback=True)
+            if exposure is not None:
+                params[EXPOSURE_KEY] = exposure
             return compute_transit_model(params, transit_time)
 
         signal = jax.vmap(transit)(geometry["period"], geometry["t0"],

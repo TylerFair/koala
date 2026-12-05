@@ -5,6 +5,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 from matplotlib.ticker import MaxNLocator
 import jax.numpy as jnp
+from models.exposure import EXPOSURE_KEY
 from models.common import apply_systematics, compute_transit_model_auto
 from models.harmonica.core import _ALL_ODD_COEFF_SPECS
 from .plotting_style import (
@@ -138,6 +139,9 @@ def _single_curve_transit_signal(t, map_params, transit_params, idx):
                 for field in basis
             ))
 
+    exposure = map_params.get(EXPOSURE_KEY, transit_params.get(EXPOSURE_KEY))
+    if exposure is not None:
+        params[EXPOSURE_KEY] = exposure
     return np.asarray(compute_transit_model_auto(params, jnp.asarray(t)))
 
 

@@ -149,6 +149,38 @@ flags:
 The options for each are on their own pages: [trends](trends.md) and [limb darkening](limb_darkening.md).
 For `light_curve_model`, the choices are `transit` (the default), `eclipse` and `phase_curve`, and the [eclipse](../case_studies/rocky_eclipse.md) and [phase-curve](../case_studies/phase_curve.md) case studies show how to set them up.
 
+### The exposure time
+
+An integration measures the average flux over its exposure, not the flux at its mid-time, so koala averages the model over each exposure.
+This is on by default for every light curve, limb-darkening law and fit.
+Leaving it out matters when the exposure is not short compared with ingress: the error grows roughly as (t_exp/τ_ingress)².
+Without it, the WASP-39 b G395H spectrum (62 s integrations) comes out 4 to 5 ppm too shallow, and a small planet with a short ingress observed with 300 s exposures comes out about 100 ppm too deep.
+
+koala needs the exposure time, in seconds.
+It looks for `exposure_time` at the top level of the file, then for `EFFINTTM` or `NGROUPS` and `TGROUP` in the input file's headers.
+If neither is there, it uses the median time between integrations and warns you.
+That includes the reset frames, so it is a little too long, and it's better to give the value from the original data headers, (NGROUPS − 1) × TGROUP:
+
+```yaml
+exposure_time: 62.21   # WASP-39 b, G395H: 70 groups of 0.90156 s
+```
+
+exoTEDRF files don't keep these headers, so set it for them.
+
+By default koala evaluates the model once per integration, at its mid-time, and builds the average from that value and the values at the four neighbouring integrations.
+The five weights average any quartic exactly, so away from the contact points the error depends on the sixth time derivative of the light curve and is far below 1e-8.
+At a contact the flux has a (t − t_c)^{3/2} kink, so the integrations within a margin of each contact are integrated properly instead: split at the contact and integrated in a variable that removes the kink.
+The margin comes from a bound on the error of the five-integration rule, worked out from the size of the kink (planet size, orbital speed, limb intensity) and the distance to the contact.
+It is set so that the error stays below `flags.exposure_tolerance`, 1e-8 in relative flux by default.
+For WASP-39 b with 62 s integrations that means 36 of the 463 integrations near the four contacts; everything else costs one evaluation.
+The log gives the margin and the number of integrations treated near the contacts.
+
+`flags.exposure_integration: full` integrates every integration with 2 to 4 Gauss–Legendre nodes, chosen from t_exp/τ_ingress, plus the same treatment at the contacts.
+It agrees with a converged integral to better than 1e-9, but is slower.
+An integer sets the number of nodes per integration of the full rule, and `off` goes back to the mid-time model.
+Harmonica outlines that are not circular always use `full`.
+Trends are not averaged: the average of a polynomial or exponential trend over an integration is the same kind of trend with different coefficients.
+
 ## Where and how it runs
 
 koala uses a GPU if JAX can see one and the CPU otherwise.

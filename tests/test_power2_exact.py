@@ -128,3 +128,20 @@ def test_batched_64_node_rule_passes_full_contact_flux_gradient_gate():
     low, high = program(64)(points), program(512)(points)
     np.testing.assert_allclose(low[0], high[0], atol=2e-10, rtol=0)
     np.testing.assert_allclose(low[1], high[1], atol=2e-7, rtol=2e-6)
+
+
+@pytest.mark.parametrize("c, alpha, r", [(0.6, 0.5, 0.12), (0.8, 0.3, 0.02), (0.4, 1.2, 0.3)])
+def test_second_separation_derivative_is_continuous_at_zero(c, alpha, r):
+    # The z == 0 branch used to be constant in z, so d2F/dz2 was exactly 0
+    # at a central transit. The flux is even and smooth there.
+    from models.jaxoplanet.power2_exact import light_curve
+    f = lambda z: light_curve(c, alpha, z, r)
+    second = jax.grad(jax.grad(f))
+    at_zero = float(second(0.0))
+    nearby = float(second(1e-6))
+    assert at_zero != 0.0
+    assert abs(at_zero - nearby) <= 1e-8 * abs(nearby)
+    assert float(jax.grad(f)(0.0)) == 0.0
+    expected = c * jnp.pi * alpha * r**2 * (1 - r**2) ** (alpha / 2 - 1) / (
+        jnp.pi * (1 - c * alpha / (alpha + 2)))
+    assert abs(at_zero - float(expected)) <= 1e-9 * abs(float(expected))

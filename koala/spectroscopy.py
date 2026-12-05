@@ -85,6 +85,7 @@ from .surface import (
 
 
 from .sampling import _build_spectroscopic_model
+from models.exposure import EXPOSURE_KEY, exposure_identity, pad_window_duration
 
 def _prepare_joint_geometry(
     flags, *, stage_name, transit_engine, spectro_sampler, nuts_kwargs,
@@ -165,7 +166,7 @@ def _spectroscopic_posterior_model(
     HARMONICA_OMEGA, PERIOD_FIXED, T0_BASE, detrend_type_multiwave,
     harmonica_spectro_parameterization, jaxoplanet_kernel, joint_geometry, ld_coefficients,
     ld_profile, param_method, samples, surface_config, time, transit_engine,
-    transit_window_optimization,
+    transit_window_optimization, exposure=None,
 ):
     """Build the median channel model and its channel-varying axes."""
     map_params = {
@@ -240,6 +241,8 @@ def _spectroscopic_posterior_model(
     in_axes_map.update({k: 0 for k in TREND_PARAMS if k in map_params})
     in_axes_map.update({k: 0 for k in SURFACE_PARAMS if k in map_params})
 
+    if exposure is not None:
+        map_params[EXPOSURE_KEY] = exposure
     final_in_axes = {k: in_axes_map.get(k, None) for k in map_params.keys()}
     return map_params, final_in_axes, selected_kernel
 
@@ -571,7 +574,9 @@ def _spectroscopic_model(geometry, model, inputs, time, ld_coefficients,
             np.asarray(time),
             np.asarray(geometry.PERIOD_FIXED),
             np.asarray(geometry.T0_BASE),
-            _spectroscopic_window_duration(geometry) + (2 * half_width if free_t0 else 0),
+            pad_window_duration(
+                _spectroscopic_window_duration(geometry) + (2 * half_width if free_t0 else 0),
+                model._engine_spectro_kw.get('exposure')),
         )
         debug(
             f"Jaxoplanet transit window ({label}): "
@@ -612,6 +617,7 @@ def _spectroscopic_model(geometry, model, inputs, time, ld_coefficients,
         }
     transit_separation = None
     if (model.transit_engine == 'jaxoplanet' and joint_geometry is None and not free_t0
+            and model._engine_spectro_kw.get('exposure') is None
             and model.surface_config.get('model') == 'transit'
             and not model.surface_config.get('spots')):
         from models.jaxoplanet.core import fixed_orbit_separation
@@ -628,6 +634,7 @@ def _spectroscopic_model(geometry, model, inputs, time, ld_coefficients,
             t0=geometry.T0_BASE, a_rs=geometry.A_RS_BASE, b=geometry.B_BASE,
             rors=geometry.RORS_BASE, ecc=geometry.HARMONICA_ECC,
             omega=geometry.HARMONICA_OMEGA, ld_profile=model.ld_profile,
+            exposure=model._engine_spectro_kw.get('exposure'),
         )
         if surface_basis is not None:
             debug(f'Prepared exact fixed-geometry surface basis for {label} inference.')
@@ -768,6 +775,7 @@ def _sample_spectroscopic_stage(geometry, model, inputs, stage, fit, spectro_sam
                 'cadence_reduction', 'off'
             ),
             'spectro_transit_grid': model._engine_spectro_kw.get('transit_grid', 'off'),
+            'exposure_integration': exposure_identity(model._engine_spectro_kw.get('exposure')),
             'spectro_transit_grid_nodes': model._engine_spectro_kw.get('transit_grid_nodes'),
             'surface_config': model.surface_config,
             'harmonica_max_order': inputs.max_harmonic_order,
@@ -914,6 +922,7 @@ def _evaluate_spectroscopic_posterior(geometry, model, fit, coefficients, sample
         samples=samples, surface_config=model.surface_config, time=fit.time,
         transit_engine=model.transit_engine,
         transit_window_optimization=model.transit_window_optimization,
+        exposure=model._engine_spectro_kw.get('exposure'),
     )
 
     num_lcs = flux.shape[0]
