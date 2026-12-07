@@ -5,6 +5,7 @@ import numpy as np
 # Load transit_grid eagerly: its module-level power-2 projection calls
 # np.linalg.pinv, which fails if the first import happens inside a jit trace.
 from . import transit_grid as _transit_grid  # noqa: F401
+from ..exposure import EXPOSURE_KEY, integrate_planet_signal
 
 
 _TRANSIT_WINDOW_INDEX_KEY = "_transit_window_indices"
@@ -183,13 +184,36 @@ def _compute_transit_model_keplerian(params, t, *, kernel="stock"):
     ecc = jnp.broadcast_to(jnp.atleast_1d(params.get('ecc', 0.0)), values[0].shape)
     omega = jnp.broadcast_to(jnp.atleast_1d(params.get('omega', 0.0)), values[0].shape)
     circular = bool(params.get('_fixed_circular_orbit', False))
+    exposure = params.get(EXPOSURE_KEY)
     def one(period, t0, a_rs, b, rors, e, w):
-        distance, foreground = orbit_separation(t, period, t0, a_rs, b, e, w, circular=circular)
-        return jnp.where(foreground, _flux_at_separation(params, distance, rors, kernel), 0.)
+        def instantaneous(times):
+            distance, foreground = orbit_separation(times, period, t0, a_rs, b, e, w, circular=circular)
+            return jnp.where(foreground, _flux_at_separation(params, distance, rors, kernel), 0.)
+        if exposure is None:
+            return instantaneous(t)
+
+        def parts(arrays):
+            # One flux call for every array (one kernel to trace and compile);
+            # each orbit is computed on its own, so an orbit shared across
+            # channels stays shared for the mid-times.
+            orbits = [orbit_separation(times, period, t0, a_rs, b, e, w, circular=circular)
+                      for times in arrays]
+            distance = jnp.concatenate([d for d, _ in orbits])
+            foreground = jnp.concatenate([f for _, f in orbits])
+            flux = jnp.where(foreground, _flux_at_separation(params, distance, rors, kernel), 0.)
+            sizes = np.cumsum([int(times.shape[0]) for times in arrays])[:-1]
+            return jnp.split(flux, sizes)
+        instantaneous.parts = parts
+        return integrate_planet_signal(
+            instantaneous, t, exposure, period=period, t0=t0, a_rs=a_rs, b=b,
+            rors=rors, ecc=e, omega=w, circular=circular, vanishes_outside=True)
     return jnp.sum(jax.vmap(one)(*values, ecc, omega), axis=0)
 
 
 def _prepared_transit(params, t, kernel):
+    if params.get(EXPOSURE_KEY) is not None:
+        raise ValueError('Prepared cadence separations cannot be exposure-integrated; '
+                         'pass the orbit (a_rs, ecc, omega) instead.')
     separation = jnp.asarray(params['_transit_separation'], dtype=jnp.float64)
     radii = jnp.atleast_1d(params['rors'])
     if separation.shape != (radii.size, t.size):
@@ -225,6 +249,16 @@ def duration_to_orbit(params):
         jnp.asarray(out['b']), jnp.asarray(out.get('rors_reference', out['rors'])),
         ecc=jnp.asarray(out.get('ecc', 0.)), omega=jnp.asarray(out.get('omega', 0.)))
     return out
+
+
+def _window_times(t, indices):
+    """Window cadences, kept concrete (host arrays) when both inputs are.
+
+    A concrete time axis lets the exposure average precompute its weights.
+    """
+    if not isinstance(t, jax.core.Tracer) and not isinstance(indices, jax.core.Tracer):
+        return np.asarray(t)[np.asarray(indices, dtype=np.int64)]
+    return jnp.asarray(t)[jnp.asarray(indices, dtype=jnp.int32)]
 
 
 def compute_transit_model(params, t, *, kernel=None, ld_profile=None):
@@ -288,12 +322,13 @@ def compute_transit_model(params, t, *, kernel=None, ld_profile=None):
     indices = params.get(_TRANSIT_WINDOW_INDEX_KEY)
     if indices is None:
         return _compute_transit_model_keplerian(params, t, kernel=selected_kernel)
+    active_t = _window_times(t, indices)
     indices = jnp.asarray(indices, dtype=jnp.int32)
     if indices.ndim != 1:
         raise ValueError("Transit-window indices must be one-dimensional.")
     if indices.shape[0] == 0:
         return jnp.zeros_like(t, dtype=jnp.float64)
-    signal = _compute_transit_model_keplerian(params, t[indices], kernel=selected_kernel)
+    signal = _compute_transit_model_keplerian(params, active_t, kernel=selected_kernel)
     return jnp.zeros_like(t, dtype=signal.dtype).at[indices].set(signal)
 
 

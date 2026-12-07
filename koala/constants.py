@@ -45,6 +45,8 @@ FLAG_TIERS = {
     'advanced': frozenset({
         'num_chains',
         'analysis_stage',
+        'exposure_integration',
+        'exposure_tolerance',
         'chunk_mode',
         'chunk_parallel_job_count',
         'chunk_parallel_job_index',

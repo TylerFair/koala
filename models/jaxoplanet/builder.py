@@ -2,6 +2,8 @@
 import jax
 import jax.numpy as jnp
 import numpyro
+
+from ..exposure import EXPOSURE_KEY
 import numpyro.distributions as dist
 import numpy as np
 
@@ -354,6 +356,7 @@ def create_whitelight_model(
     trend_parameterization='physical', two_spot_ordering='legacy', ld_variant_as_data=False,
     gp_solver=None, gp_assume_sorted=False, parameter_priors=None,
     power2_evaluation='auto', trend_priors=None, gaussian_ld_width=GAUSSIAN_LD_WIDTH,
+    exposure=None,
 ):
     """Jaxoplanet white-light model with duration- or a_rs-based geometry.
 
@@ -494,6 +497,8 @@ def create_whitelight_model(
         params.update(_sample_surface_parameters(surface_config, n_planets))
         if surface_basis is not None:
             params["_surface_basis"] = surface_basis
+        if exposure is not None:
+            params[EXPOSURE_KEY] = exposure
 
         params.update(sample_whitelight_trend(
             t, prior_params, detrend_components, trend_parameterization,
@@ -527,7 +532,7 @@ def create_vectorized_model(
     ld_uniform_basis='uplus_uminus', ld_uniform_coefficient_bounds=(0.0, 1.0),
     ld_variant_as_data=False, joint_geometry=False,
     power2_evaluation='auto', power2_table=None, trend_basis='elapsed_days',
-    trend_bounds=None, gaussian_ld_width=GAUSSIAN_LD_WIDTH,
+    trend_bounds=None, gaussian_ld_width=GAUSSIAN_LD_WIDTH, exposure=None,
 ):
     """Jaxoplanet spectroscopy with a wavelength-independent Keplerian orbit.
 
@@ -679,9 +684,12 @@ def create_vectorized_model(
             raise ValueError('free_t0 cannot use a fixed-orbit power-2 table.')
     # With the CUDA kernel the fused score also beats the full likelihood on short light
     # curves; with JAX alone it does not, so CPU runs keep the full likelihood there.
+    # The fused score evaluates the flux at cadence mid-times only; an
+    # exposure-averaged model takes the ordinary route, which still uses the
+    # CUDA quadratic flux kernel at every quadrature node.
     quadratic_score_route = (
         free_t0 and resolved_kernel == 'quadratic_contact_safe' and ld_profile == 'quadratic'
-        and surface_config.get('fit_geometry', True)
+        and surface_config.get('fit_geometry', True) and exposure is None
     )
     if quadratic_score_route:
         from .quadratic_cuda import accelerated
@@ -903,6 +911,9 @@ def create_vectorized_model(
                 )
                 in_axes['_power2_use_table'] = None
         in_axes.update(a_rs=None, ecc=None, omega=None)
+        if exposure is not None:
+            params[EXPOSURE_KEY] = exposure
+            in_axes[EXPOSURE_KEY] = None
         if transit_separation is not None:
             if free_t0 or joint_geometry or surface_config.get('model') != 'transit' or surface_config.get('spots'):
                 raise ValueError('Prepared separations require fixed geometry and an unspotted transit.')
@@ -1304,7 +1315,7 @@ def create_vectorized_model(
 
             # The fused score takes one fixed orbit shared by every channel.
             use_quadratic_score = (
-                free_t0 and resolved_kernel == 'quadratic_contact_safe'
+                exposure is None and free_t0 and resolved_kernel == 'quadratic_contact_safe'
                 and ld_profile == 'quadratic' and n_planets == 1
                 and not joint_geometry and surface_config.get('fit_geometry', True)
                 and all(jnp.size(value) == 1 for value in (PERIOD, a_rs, bs, mu_ecc, mu_omega))

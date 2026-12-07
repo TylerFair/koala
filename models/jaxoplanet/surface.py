@@ -349,6 +349,24 @@ def compute_surface_model(
         raise ValueError(
             "surface model must be 'transit', 'eclipse', or 'phase_curve'."
         )
+    from ..exposure import EXPOSURE_KEY, integrate_planet_signal
+    exposure = params.get(EXPOSURE_KEY)
+    if exposure is not None:
+        instantaneous_params = {k: v for k, v in params.items() if k != EXPOSURE_KEY}
+
+        def instantaneous(times):
+            return compute_surface_model(
+                instantaneous_params, times, model=model, spots=spots,
+                spot_degree=spot_degree, order=order)
+
+        # Transit and eclipse contacts are the only kinks; the phase curve
+        # and rotating spots are smooth over an integration.
+        return integrate_planet_signal(
+            instantaneous, jnp.asarray(t), exposure,
+            period=_one(params["period"], "period"), t0=_one(params["t0"], "t0"),
+            a_rs=_one(params["a_rs"], "a_rs"), b=_one(params["b"], "b"),
+            rors=_one(params["rors"], "rors"), ecc=_one(params.get("ecc", 0.0), "ecc"),
+            omega=_one(params.get("omega", 0.0), "omega"), eclipse=True)
     if (model in {"eclipse", "phase_curve"} and not spots
             and params.get("stellar_spot_contrast") is None
             and jnp.size(jnp.asarray(params.get("u", ()))) <= 2):
